@@ -307,6 +307,13 @@ button{cursor:pointer;border:none;background:none;}
 .modal-foot{display:flex;gap:var(--s1);padding:var(--s2) var(--s3) var(--s3);border-top:1px solid var(--border);}
 .modal-foot .spacer{margin-left:auto;}
 .field label{display:block;font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:6px;}
+.auth-overlay{z-index:400;background:var(--bg,rgba(20,22,32,.6));}
+.auth-modal{max-width:400px;}
+.auth-msg{font-size:13px;border-radius:var(--r-md);padding:10px 12px;background:var(--purple-soft);color:var(--text);}
+.auth-msg.err{background:var(--red-soft);color:var(--red);}
+.auth-switch{font-size:13px;color:var(--text-2);text-align:center;}
+.auth-switch button{color:var(--purple);font-weight:600;}
+.field input[type=email],.field input[type=password],
 .field input[type=text],.field input[type=date],.field textarea,.field select{
   width:100%;background:var(--gray);border:1px solid transparent;border-radius:var(--r-md);padding:10px 12px;outline:none;transition:border-color .18s,background .18s;}
 .field textarea{resize:vertical;min-height:84px;}
@@ -432,6 +439,23 @@ html[data-theme="dark"] .toast{background:#2A2F40;}
 
 <div class="scrim" id="scrim"></div>
 
+<!-- ===== SIGN-IN (Supabase Auth) ===== -->
+<div class="overlay auth-overlay" id="authOverlay">
+  <form class="modal auth-modal" id="authForm" novalidate>
+    <div class="modal-head">
+      <div class="brand-mark"><svg class="icon"><use href="#i-layers"/></svg></div>
+      <h2 id="authTitle">Sign in to Flowlane</h2>
+    </div>
+    <div class="modal-body">
+      <div class="auth-msg" id="authMsg" hidden></div>
+      <div class="field"><label for="authEmail">Email</label><input id="authEmail" type="email" autocomplete="email" required></div>
+      <div class="field"><label for="authPass">Password</label><input id="authPass" type="password" autocomplete="current-password" minlength="6" required></div>
+      <button class="btn btn-primary btn-lg" id="authSubmit" type="submit" style="justify-content:center">Sign in</button>
+      <div class="auth-switch"><span id="authSwitchTxt">No account yet?</span> <button type="button" id="authSwitch">Create one</button></div>
+    </div>
+  </form>
+</div>
+
 <div class="app">
   <!-- ===== SIDEBAR ===== -->
   <aside class="sidebar" id="sidebar">
@@ -449,6 +473,7 @@ html[data-theme="dark"] .toast{background:#2A2F40;}
     </nav>
     <div class="side-foot">
       <button class="nav-item" id="btnTheme"><svg class="icon"><use href="#i-moon"/></svg><span id="themeLabel">Dark mode</span></button>
+      <button class="nav-item" id="btnSignOut" title=""><svg class="icon"><use href="#i-user"/></svg><span>Sign out</span></button>
       <button class="side-user" id="btnWhoami">
         <span class="avatar" id="meAvatar">A</span>
         <span class="meta"><b id="meName">Ahmed</b><span>Working as</span></span>
@@ -640,6 +665,7 @@ html[data-theme="dark"] .toast{background:#2A2F40;}
 <div class="menu" id="menu"></div>
 <div class="toasts" id="toasts"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 /* ============================================================
    1. CONSTANTS
@@ -675,25 +701,74 @@ const COL_DOTS = ['#9096AB','#3C8DF0','#00B894','#6C5CE7','#F0A93B','#E84393'];
 /* ============================================================
    2. STORAGE  (window.storage → localStorage → memory)
    ============================================================ */
-const KEY = 'flowlane:v1';
-let memoryFallback = null;
+/* Boards live in Supabase (table public.kanban_states, one row per user,
+   protected by row-level security). localStorage keeps a per-user cache. */
+const SUPABASE_URL = 'https://ienxidmcqofuqmrqouuv.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_Yt3YvmOux9WojrHIByN3tA_NrtS423o'; // publishable: safe in the browser
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const LEGACY_KEY = 'flowlane:v1';          // pre-Supabase, browser-only data
+let userId = null;
+let remoteReady = false;                    // never write before a successful load
+const cacheKey = () => LEGACY_KEY + ':' + userId;
+const readLocal = k => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch(e){ return null; } };
 const Store = {
   async load(){
-    if (window.storage) {
-      try { const r = await window.storage.get(KEY); if (r && r.value) return JSON.parse(r.value); }
-      catch(e){ /* key missing or unavailable */ }
-    }
-    try { const v = localStorage.getItem(KEY); if (v) return JSON.parse(v); } catch(e){}
-    return memoryFallback;
+    const { data, error } = await sb.from('kanban_states').select('data').eq('user_id', userId).maybeSingle();
+    if (error) { remoteReady = false; return { s: readLocal(cacheKey()), error }; }
+    remoteReady = true;
+    if (data) return { s: data.data };
+    // First sign-in on this account: carry over boards made before sign-in existed.
+    const legacy = readLocal(LEGACY_KEY);
+    if (legacy) { try { localStorage.removeItem(LEGACY_KEY); } catch(e){} }
+    return { s: legacy };
   },
   async save(data){
-    const str = JSON.stringify(data);
-    if (window.storage) {
-      try { await window.storage.set(KEY, str); return; } catch(e){}
-    }
-    try { localStorage.setItem(KEY, str); } catch(e){ memoryFallback = JSON.parse(str); }
+    try { localStorage.setItem(cacheKey(), JSON.stringify(data)); } catch(e){}
+    if (!remoteReady) return;
+    const { error } = await sb.from('kanban_states')
+      .upsert({ user_id: userId, data, updated_at: new Date().toISOString() });
+    if (error) toast('Could not save to the cloud: ' + error.message);
   }
 };
+
+/* ---------- Sign-in screen ---------- */
+function waitForSignIn(){
+  return new Promise(resolve => {
+    const ov = document.getElementById('authOverlay');
+    const form = document.getElementById('authForm');
+    const msg = document.getElementById('authMsg');
+    const submit = document.getElementById('authSubmit');
+    let mode = 'in';
+    const show = (text, err) => { msg.textContent = text; msg.classList.toggle('err', !!err); msg.hidden = !text; };
+    const setMode = m => {
+      mode = m;
+      document.getElementById('authTitle').textContent = m === 'in' ? 'Sign in to Flowlane' : 'Create your Flowlane account';
+      submit.textContent = m === 'in' ? 'Sign in' : 'Create account';
+      document.getElementById('authSwitchTxt').textContent = m === 'in' ? 'No account yet?' : 'Already have an account?';
+      document.getElementById('authSwitch').textContent = m === 'in' ? 'Create one' : 'Sign in';
+      document.getElementById('authPass').autocomplete = m === 'in' ? 'current-password' : 'new-password';
+      show('');
+    };
+    document.getElementById('authSwitch').onclick = () => setMode(mode === 'in' ? 'up' : 'in');
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const email = document.getElementById('authEmail').value.trim();
+      const password = document.getElementById('authPass').value;
+      if (!email || password.length < 6) return show('Enter your email and a password of at least 6 characters.', true);
+      submit.disabled = true;
+      const res = mode === 'in'
+        ? await sb.auth.signInWithPassword({ email, password })
+        : await sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+      submit.disabled = false;
+      if (res.error) return show(res.error.message, true);
+      if (!res.data.session) { setMode('in'); return show('Check your email and click the confirmation link, then sign in here.'); }
+      ov.classList.remove('open');
+      resolve(res.data.session.user);
+    };
+    ov.classList.add('open');
+    setTimeout(() => document.getElementById('authEmail').focus(), 50);
+  });
+}
 
 /* ============================================================
    3. STATE
@@ -1718,10 +1793,17 @@ function normalise(s){
   return s;
 }
 (async function init(){
-  state = normalise(await Store.load());
+  const { data: { session } } = await sb.auth.getSession();
+  const user = session ? session.user : await waitForSignIn();
+  userId = user.id;
+  $('#btnSignOut').title = 'Signed in as ' + (user.email || '');
+  $('#btnSignOut').onclick = async () => { await sb.auth.signOut(); location.reload(); };
+  const { s, error } = await Store.load();
+  state = normalise(s);
   applyTheme();
   renderAll();
-  save();
+  if (error) toast('Could not load your boards from the cloud. Changes are kept on this device only until you reload.');
+  else save();
 })();
 
 </script>
